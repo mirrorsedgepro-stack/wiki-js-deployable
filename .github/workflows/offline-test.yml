@@ -23,7 +23,7 @@ jobs:
           sudo systemctl stop docker.socket docker containerd || true
           sudo apt-get purge -y -qq 'moby-*' containerd docker-ce docker-ce-cli containerd.io >/dev/null 2>&1 || true
           sudo rm -rf /var/lib/docker /etc/docker /usr/bin/docker /usr/local/bin/docker*
-          ! command -v docker
+          if command -v docker; then echo "Docker still installed"; exit 1; fi
           # Only the runner agent (this user) may open new outside connections; root, _apt and containers may not.
           for t in iptables ip6tables; do
             sudo $t -I OUTPUT 1 -o lo -j ACCEPT
@@ -31,7 +31,7 @@ jobs:
             sudo $t -I OUTPUT 3 -m conntrack --ctstate NEW -j REJECT
           done
           sudo iptables -I FORWARD 1 -m conntrack --ctstate NEW ! -o docker0 -j REJECT
-          ! sudo timeout 10 curl -fsS -o /dev/null https://archive.ubuntu.com
+          if sudo timeout 10 curl -fsS -o /dev/null https://archive.ubuntu.com; then echo "internet still reachable"; exit 1; fi
       - name: Install the wiki
         run: cd ~/t/wikijs-offline-3.7.0-ubuntu24.04-amd64 && sudo bash install.sh
       - name: Sign in
@@ -45,7 +45,7 @@ jobs:
           ok="$(login "$pw")"; echo "$ok"; [[ "$ok" == *'"nextAction":"changePassword"'* ]]
           bad="$(login wrongpass)"; echo "$bad"; [[ "$bad" == *ERR_LOGIN_FAILED* ]]
           sudo docker compose ps
-          ! sudo grep -q ADMIN_PASS .env
+          if sudo grep -q ADMIN_PASS .env; then echo "ADMIN_PASS left in .env"; exit 1; fi
           again="$(cd ~/t/wikijs-offline-3.7.0-ubuntu24.04-amd64 && sudo bash install.sh 2>&1)"; echo "$again"; [[ "$again" == *'Already installed'* ]]
       - name: Install the requirements and use npm offline
         run: |
