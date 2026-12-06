@@ -42,11 +42,11 @@ jobs:
           strat="$(sql "select k from wiki.users, jsonb_each(auth) e(k,v) where email='admin@wiki.local'")"
           pw="$(sudo sed -n 's/^Password: //p' ADMIN_LOGIN.txt)"
           login() { curl -ks -X PUT -H 'content-type: application/json' -d "{\"strategyId\":\"$strat\",\"username\":\"admin@wiki.local\",\"password\":\"$1\"}" "https://127.0.0.1/_api/sites/$site/auth/login"; }
-          login "$pw" | tee /dev/stderr | grep -q '"nextAction":"changePassword"'
-          login wrongpass | tee /dev/stderr | grep -q ERR_LOGIN_FAILED
+          ok="$(login "$pw")"; echo "$ok"; [[ "$ok" == *'"nextAction":"changePassword"'* ]]
+          bad="$(login wrongpass)"; echo "$bad"; [[ "$bad" == *ERR_LOGIN_FAILED* ]]
           sudo docker compose ps
-          sudo grep -c ADMIN_PASS .env && exit 1 || true
-          cd ~/t/wikijs-offline-3.7.0-ubuntu24.04-amd64 && sudo bash install.sh | grep 'Already installed'
+          ! sudo grep -q ADMIN_PASS .env
+          again="$(cd ~/t/wikijs-offline-3.7.0-ubuntu24.04-amd64 && sudo bash install.sh 2>&1)"; echo "$again"; [[ "$again" == *'Already installed'* ]]
       - name: Install the requirements and use npm offline
         run: |
           sudo rm -f /usr/local/bin/node /usr/local/bin/npm /usr/local/bin/npx   # the runner's own Node.js
@@ -60,3 +60,8 @@ jobs:
           (cd wiki-src/backend && PUPPETEER_SKIP_DOWNLOAD=1 npm install --offline --cache "$C" --no-save --loglevel=error puppeteer@$(sed -n 's/^installVersion: *//p' modules/extensions/puppeteer/definition.yml))
           chmod +x chrome/chrome-headless-shell/*/*/chrome-headless-shell
           chrome/chrome-headless-shell/*/*/chrome-headless-shell --version
+      - name: Turn the internet back on (for the log upload)
+        if: always()
+        run: |
+          for t in iptables ip6tables; do sudo $t -D OUTPUT -m conntrack --ctstate NEW -j REJECT || true; done
+          sudo iptables -D FORWARD -m conntrack --ctstate NEW ! -o docker0 -j REJECT || true
