@@ -1,0 +1,62 @@
+# Manual test of a release on a real x86-64 Ubuntu 24.04 machine, with the internet cut before installing.
+name: offline-test
+on:
+  workflow_dispatch:
+    inputs:
+      tag: {description: Release tag, default: v3.7.0-1}
+permissions: {contents: read}
+jobs:
+  amd64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Download the release
+        env: {GH_TOKEN: "${{ github.token }}", TAG: "${{ inputs.tag }}"}
+        run: |
+          mkdir ~/t && cd ~/t
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p '*amd64*'
+          sha256sum -c *.sha256
+          for z in *.zip; do python3 -m zipfile -e "$z" .; done
+          rm *.zip
+      - name: Remove the runner's Docker and cut the internet
+        run: |
+          sudo systemctl stop docker.socket docker containerd || true
+          sudo apt-get purge -y -qq 'moby-*' containerd docker-ce docker-ce-cli containerd.io >/dev/null 2>&1 || true
+          sudo rm -rf /var/lib/docker /etc/docker /usr/bin/docker /usr/local/bin/docker*
+          ! command -v docker
+          # Only the runner agent (this user) may open new outside connections; root, _apt and containers may not.
+          for t in iptables ip6tables; do
+            sudo $t -I OUTPUT 1 -o lo -j ACCEPT
+            sudo $t -I OUTPUT 2 -m owner --uid-owner "$(id -u)" -j ACCEPT
+            sudo $t -I OUTPUT 3 -m conntrack --ctstate NEW -j REJECT
+          done
+          sudo iptables -I FORWARD 1 -m conntrack --ctstate NEW ! -o docker0 -j REJECT
+          ! sudo timeout 10 curl -fsS -o /dev/null https://archive.ubuntu.com
+      - name: Install the wiki
+        run: cd ~/t/wikijs-offline-3.7.0-ubuntu24.04-amd64 && sudo bash install.sh
+      - name: Sign in
+        run: |
+          cd /opt/wikijs
+          sql() { sudo docker compose exec -T db psql -U wiki -d wiki -Atc "$1"; }
+          site="$(sql 'select id from wiki.sites limit 1')"
+          strat="$(sql "select k from wiki.users, jsonb_each(auth) e(k,v) where email='admin@wiki.local'")"
+          pw="$(sudo sed -n 's/^Password: //p' ADMIN_LOGIN.txt)"
+          login() { curl -ks -X PUT -H 'content-type: application/json' -d "{\"strategyId\":\"$strat\",\"username\":\"admin@wiki.local\",\"password\":\"$1\"}" "https://127.0.0.1/_api/sites/$site/auth/login"; }
+          login "$pw" | tee /dev/stderr | grep -q '"nextAction":"changePassword"'
+          login wrongpass | tee /dev/stderr | grep -q ERR_LOGIN_FAILED
+          sudo docker compose ps
+          sudo grep -c ADMIN_PASS .env && exit 1 || true
+          cd ~/t/wikijs-offline-3.7.0-ubuntu24.04-amd64 && sudo bash install.sh | grep 'Already installed'
+      - name: Install the requirements and use npm offline
+        run: |
+          sudo rm -f /usr/local/bin/node /usr/local/bin/npm /usr/local/bin/npx   # the runner's own Node.js
+          cd ~/t/wikijs-offline-requirements-3.7.0-ubuntu24.04-amd64
+          sudo bash install-requirements.sh
+          export PATH=/usr/local/bin:$PATH C="$PWD/npm-cache"
+          node -v | grep -q v26.13.1
+          (cd wiki-src/backend && npm ci --offline --cache "$C" --no-audit --no-fund --loglevel=error)
+          (cd wiki-src/blocks && npm ci --offline --cache "$C" --no-audit --no-fund --loglevel=error && npm run build)
+          (cd wiki-src/frontend && npm ci --offline --cache "$C" --no-audit --no-fund --loglevel=error && npm run build)
+          (cd wiki-src/backend && PUPPETEER_SKIP_DOWNLOAD=1 npm install --offline --cache "$C" --no-save --loglevel=error puppeteer@$(sed -n 's/^installVersion: *//p' modules/extensions/puppeteer/definition.yml))
+          chmod +x chrome/chrome-headless-shell/*/*/chrome-headless-shell
+          chrome/chrome-headless-shell/*/*/chrome-headless-shell --version
