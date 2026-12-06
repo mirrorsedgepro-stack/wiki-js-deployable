@@ -1,0 +1,75 @@
+# Wiki.js 3.7.0 (upstream image, unchanged), offline. Use install.sh the first time, not this.
+name: ${WIKI_PROJECT:-wikijs}
+services:
+  db:
+    image: wikijs-offline/postgres:18.7
+    pull_policy: never
+    restart: unless-stopped
+    mem_limit: 1g
+    environment:
+      TZ: ${TZ:-Etc/UTC}
+      POSTGRES_USER: wiki
+      POSTGRES_DB: wiki
+      POSTGRES_PASSWORD: ${WIKI_DB_PASSWORD:?set in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql      # PostgreSQL 18 keeps its data in a folder below this
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U wiki -d wiki"]   # TCP: not the first-start server
+      interval: 5s
+      timeout: 5s
+      retries: 24
+
+  wiki:
+    image: wikijs-offline/wiki:3.7.0
+    pull_policy: never
+    restart: unless-stopped
+    mem_limit: 2g
+    depends_on:
+      db: {condition: service_healthy}
+    environment:
+      TZ: ${TZ:-Etc/UTC}
+      DB_HOST: db
+      DB_PORT: "5432"
+      DB_NAME: wiki
+      DB_USER: wiki
+      DB_PASS: ${WIKI_DB_PASSWORD:?set in .env}
+      OFFLINE: "true"                   # no update check, no telemetry
+      # Only read on the first start against an empty database; install.sh removes ADMIN_PASS afterwards.
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-}
+      ADMIN_PASS: ${ADMIN_PASS:-}
+    volumes:
+      - content:/wiki/data/content
+      - repo:/wiki/data/repo
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS -o /dev/null http://127.0.0.1:3000/_api/sites/current"]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+      start_period: 60s
+
+  web:
+    image: wikijs-offline/nginx:1.30.8
+    pull_policy: never
+    restart: unless-stopped
+    mem_limit: 128m
+    depends_on:
+      wiki: {condition: service_healthy}
+    environment:
+      WIKI_HTTPS_PORT: ${WIKI_HTTPS_PORT:-443}
+      NGINX_ENVSUBST_FILTER: "^WIKI_HTTPS_PORT$"
+    ports:
+      - "${WIKI_HTTP_PORT:-80}:80"
+      - "${WIKI_HTTPS_PORT:-443}:443"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    volumes:
+      - ./tls:/etc/nginx/tls:ro,z
+      - ./web:/etc/nginx/templates:ro,z
+
+volumes:
+  pgdata:
+  content:
+  repo:
