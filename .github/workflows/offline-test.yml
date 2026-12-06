@@ -28,7 +28,9 @@ jobs:
           for t in iptables ip6tables; do
             sudo $t -I OUTPUT 1 -o lo -j ACCEPT
             sudo $t -I OUTPUT 2 -m owner --uid-owner "$(id -u)" -j ACCEPT
-            sudo $t -I OUTPUT 3 -m conntrack --ctstate NEW -j REJECT
+            sudo $t -I OUTPUT 3 -o docker0 -j ACCEPT   # Docker's port proxy (root) to the containers
+            sudo $t -I OUTPUT 4 -o br-+ -j ACCEPT
+            sudo $t -I OUTPUT 5 -m conntrack --ctstate NEW -j REJECT
           done
           sudo iptables -I FORWARD 1 -m conntrack --ctstate NEW ! -o docker0 -j REJECT
           if sudo timeout 10 curl -fsS -o /dev/null https://archive.ubuntu.com; then echo "internet still reachable"; exit 1; fi
