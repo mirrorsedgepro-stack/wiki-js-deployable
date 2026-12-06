@@ -1,0 +1,1 @@
+build-essential ca-certificates curl fonts-liberation git gnupg openssh-client openssl pandoc python3 tini unzip xz-utils
