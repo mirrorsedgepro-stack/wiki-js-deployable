@@ -71,6 +71,44 @@ Of `.env` it shows key names only. Copy it to a USB stick, then on the server:
 
 Bring the stick back to read the result.
 
+## Importing another wiki's data
+
+To make this server an exact copy of another Wiki.js 3 (every page and its history, file, group, content block and
+setting), build a transfer kit on the machine that hosts the source wiki, then run it here. Your own accounts are kept.
+
+On the source machine (connected, Docker):
+
+    tools/build-transfer-kit.sh /media/usb amd64     # or arm64; -> /media/usb/wiki-transfer-<date>/
+
+The defaults fit the ARES-J wiki; the script's header lists what to set for another source.
+
+The kit holds two large files, so use a stick of 16 GB or more formatted exFAT or ext4, not FAT32. The kit has:
+- the source's Wiki.js image;
+- a `pg_dump` of its database;
+- `import.sh`, `survey.sh`, a manifest and checksums.
+
+Then on this server, from the kit's folder:
+
+    sudo bash import.sh
+    sudo cat /opt/wikijs/LOGINS.txt
+
+`import.sh` does this, in order:
+1. Checks the files and the free space.
+2. Backs up this wiki to `/opt/wikijs/backup-before-import-<time>.dump`.
+3. Loads the image and replaces the database.
+4. Switches off the source's GitLab/OIDC sign-in and removes its API keys, tokens and sessions.
+5. Switches off the accounts the kit names, such as the source's service accounts.
+6. Gives the source's other people fresh passwords. Each must change theirs at first sign-in; they are listed in `LOGINS.txt`.
+7. Carries this server's own accounts over from the backup, with their passwords and groups. It skips any whose email the copy already has.
+8. Starts the wiki and compares its counts with the kit's.
+9. Runs the survey.
+
+If it stops part-way, fix what it says and run it again: it keeps using the first backup. At the end it prints the
+commands to roll back.
+
+Re-running a newer kit later replaces the wiki again, so changes made here since the last import are lost, apart from
+the accounts.
+
 ## Building the zips
 
 On a connected Linux machine with Docker: `build/build-package.sh amd64` and `build/build-package.sh arm64`.

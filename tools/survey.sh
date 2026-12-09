@@ -55,6 +55,7 @@ sql() { compose exec -T db psql -U wiki -d wiki -At -c "$1" 2>&1 || echo "(query
     for t in pages pageHistory assets users groups blocks comments tags; do
       echo "$t: $(sql "select count(*) from wiki.\"$t\"")"
     done
+    echo "site hostnames (* = any; a set name makes https://127.0.0.1 and the health check 404): $(sql "select string_agg(hostname, ', ') from wiki.sites")"
     echo "sign-in strategies (module:enabled): $(sql "select string_agg(module || ':' || \"isEnabled\", ', ') from wiki.authentication")"
     echo "content blocks (key version): $(sql "select string_agg(block || ' ' || coalesce(definition->>'version', '?'), ', ' order by block) from wiki.blocks where \"isCustom\"")"
     echo "top folders: $(sql "select string_agg(f || ' ' || n, ', ') from (select split_part(path, '/', 1) f, count(*) n from wiki.pages group by 1 order by 2 desc limit 15) t")"
