@@ -53,6 +53,24 @@ from the same release. How to use it: [requirements/README.md](requirements/READ
 It starts again by itself after a reboot. **`docker compose down -v` deletes the wiki's data.** To use your own
 certificate, replace `tls/wiki.crt` and `tls/wiki.key`, then `sudo docker compose restart web`.
 
+## Surveying a server
+
+`tools/survey.sh` records what a server has, without changing anything or printing any secret. It records:
+- the OS, CPU type, memory and disk;
+- the Docker and Compose versions;
+- the wiki's containers and images;
+- the Wiki.js and PostgreSQL versions;
+- page, file, account and block counts;
+- the sign-in methods and listening ports;
+- the last 50 wiki log lines.
+
+Of `.env` it shows key names only. Copy it to a USB stick, then on the server:
+
+    sudo bash survey.sh            # writes survey-<host>-<time>.txt next to itself, on the stick
+    sudo WIKI_DIR=/srv/wiki bash survey.sh   # if the wiki is not in /opt/wikijs
+
+Bring the stick back to read the result.
+
 ## Building the zips
 
 On a connected Linux machine with Docker: `build/build-package.sh amd64` and `build/build-package.sh arm64`.
