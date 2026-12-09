@@ -128,6 +128,7 @@ On the disconnected server, from this folder:
   sudo bash survey.sh        # optional, before: what is there now (writes survey-*.txt here)
   sudo bash import.sh        # backs up, then replaces the wiki with this copy (a few minutes)
   sudo cat /opt/wikijs/LOGINS.txt
+(add the server's DNS name and IP to give the wiki that address: sudo bash import.sh wiki.example.net 10.0.0.5)
 
 Bring the stick back: the survey-*.txt files on it say what happened.
 EOF
@@ -149,9 +150,11 @@ if (( SEALED )); then
 Sealed wiki transfer kit ($SOURCE_NAME), built $(date -u +%F) for a wiki-js-deployable server, Ubuntu 24.04 $ARCH.
 The data.tar.gpg parts are encrypted; the passphrase travels separately.
 
-Put every file in one folder on the server (somewhere with 15 GB free, e.g. /opt/wiki-transfer), then from it:
-  sudo bash import.sh        # checks the parts, asks for the passphrase, backs up, then replaces the wiki
+Put every file in one folder on the server (somewhere with 15 GB free, e.g. your home folder), then from it:
+  sudo bash import.sh NAME IP   # checks the parts, asks for the passphrase, backs up, then replaces the wiki
   sudo cat /opt/wikijs/LOGINS.txt
+NAME and IP are the server's DNS name and address (e.g. wiki.example.net 10.0.0.5); leave both out to use the
+address the kit was built for.
 EOF
 fi
 (cd "$KIT" && find . -maxdepth 1 -type f ! -name SHA256SUMS ! -name 'survey-*' -printf '%P\n' | LC_ALL=C sort | xargs -d '\n' sha256sum > SHA256SUMS)

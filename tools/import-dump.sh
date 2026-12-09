@@ -2,6 +2,8 @@
 # Replace this server's wiki with another Wiki.js's data: its database dump, run under the same Wiki.js image.
 #
 #   sudo bash import.sh            # from the transfer kit's folder (wiki.dump, wiki-*.tar, manifest.txt, SHA256SUMS)
+#   sudo bash import.sh NAME IP    # the same, for a server at NAME and IP: overrides SITE_NAME and SITE_IP in import.conf,
+#                                  # so one kit serves any network (IP may be left out; NAME alone is checked by name)
 #
 # A sealed kit (build-transfer-kit.sh --sealed: data.tar.gpg.part-*, wiki-*.tar.part-*) is checked, the passphrase
 # asked for, and unsealed into the same folder first (about 7 GB more), decrypted with the gpg in this server's own
@@ -17,7 +19,7 @@
 #      server's own accounts carried over from the backup, with their own passwords and groups, and this
 #      server's own signing keys and session secret put back (the kit carries none)
 #   5. starts the wiki, waits for it to be healthy, and compares its counts with manifest.txt
-#      If import.conf names this server (SITE_NAME, SITE_IP): page links to the source's address (SOURCE_HOST) are
+#      If import.conf or the command line names this server (SITE_NAME, SITE_IP): page links to the source's address (SOURCE_HOST) are
 #      pointed at SITE_NAME, a self-signed certificate gains SITE_NAME and SITE_IP, and SITE_NAME is added to
 #      /etc/hosts when DNS does not know it (a DNS record that says another address is reported, not overridden)
 #   6. runs survey.sh, so the stick carries the result back
@@ -25,6 +27,8 @@
 # Options, as environment variables: WIKI_DIR (default /opt/wikijs), MIN_FREE_GB (default 15).
 # Re-running replaces the wiki again: anything changed on it since the last import is lost (the backup keeps it).
 set -euo pipefail
+ARG_NAME="${1:-}"; ARG_IP="${2:-}"
+NAME_RE='^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$'; IP_RE='^([0-9]{1,3}\.){3}[0-9]{1,3}$'
 
 WIKI_DIR="${WIKI_DIR:-/opt/wikijs}"
 MIN_FREE_GB="${MIN_FREE_GB:-15}"
@@ -42,6 +46,8 @@ manifest() { sed -n "s/^$1=//p" "$KIT/manifest.txt" | head -1; }
 
 [[ $EUID -eq 0 ]] || die "run it with sudo"
 [[ -f "$WIKI_DIR/compose.yaml" ]] || die "no $WIKI_DIR/compose.yaml: install the wiki first, or set WIKI_DIR"
+[[ -z "$ARG_NAME" || "$ARG_NAME" =~ $NAME_RE ]] || die "$ARG_NAME is not a host name (usage: import.sh [NAME [IP]])"
+[[ -z "$ARG_IP" || "$ARG_IP" =~ $IP_RE ]] || die "$ARG_IP is not an IPv4 address (usage: import.sh [NAME [IP]])"
 [[ -f "$KIT/SHA256SUMS" ]] || die "the kit has no SHA256SUMS"
 # The checksums cover what the kit was built with; files unsealed from it, or parts removed after, are skipped.
 (cd "$KIT" && sha256sum -c --quiet --ignore-missing SHA256SUMS) || die "a file in the kit is damaged (SHA256SUMS): copy the kit again"
@@ -88,8 +94,9 @@ DISABLE_ACCOUNTS=""; SITE_NAME=""; SITE_IP=""; SOURCE_HOST=""
 HOSTS_FILE="${HOSTS_FILE:-/etc/hosts}"
 # shellcheck source=/dev/null
 [[ -f "$KIT/import.conf" ]] && . "$KIT/import.conf"
-[[ -z "$SITE_NAME" || "$SITE_NAME" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || die "import.conf: SITE_NAME is not a host name"
-[[ -z "$SITE_IP" || "$SITE_IP" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || die "import.conf: SITE_IP is not an IPv4 address"
+[[ -n "$ARG_NAME" ]] && { SITE_NAME="$ARG_NAME"; SITE_IP="$ARG_IP"; }
+[[ -z "$SITE_NAME" || "$SITE_NAME" =~ $NAME_RE ]] || die "SITE_NAME ($SITE_NAME) is not a host name"
+[[ -z "$SITE_IP" || "$SITE_IP" =~ $IP_RE ]] || die "SITE_IP ($SITE_IP) is not an IPv4 address"
 [[ -z "$SOURCE_HOST" || "$SOURCE_HOST" =~ ^[A-Za-z0-9.-]+$ ]] || die "import.conf: SOURCE_HOST is not a host name"
 
 say "Checking the kit"
