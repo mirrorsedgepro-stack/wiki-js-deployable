@@ -3,6 +3,10 @@
 #
 #   sudo bash import.sh            # from the transfer kit's folder (wiki.dump, wiki-*.tar, manifest.txt, SHA256SUMS)
 #
+# A sealed kit (build-transfer-kit.sh --sealed: data.tar.gpg.part-*, wiki-*.tar.part-*) is checked, the passphrase
+# asked for, and unsealed into the same folder first (about 7 GB more), decrypted with the gpg in this server's own
+# Postgres image, so the host needs nothing extra.
+#
 # What it does, in order (it stops at the first failure; nothing is overwritten before step 1 succeeds):
 #   1. backs up this wiki: WIKI_DIR/backup-before-import-<time>.dump and compose.yaml.before-import-<time>
 #   2. loads the kit's Wiki.js image (it must be this host's architecture) and points compose.yaml at it
@@ -10,7 +14,8 @@
 #   4. adjusts it for this server: GitLab/OIDC sign-in off; the source's API keys, tokens and sessions removed;
 #      the accounts in import.conf's DISABLE_ACCOUNTS switched off; every other person in the copy given a fresh
 #      local password they must change at first sign-in, saved to WIKI_DIR/LOGINS.txt (root only); then this
-#      server's own accounts carried over from the backup, with their own passwords and groups
+#      server's own accounts carried over from the backup, with their own passwords and groups, and this
+#      server's own signing keys and session secret put back (the kit carries none)
 #   5. starts the wiki, waits for it to be healthy, and compares its counts with manifest.txt
 #   6. runs survey.sh, so the stick carries the result back
 #
@@ -33,6 +38,43 @@ manifest() { sed -n "s/^$1=//p" "$KIT/manifest.txt" | head -1; }
 
 [[ $EUID -eq 0 ]] || die "run it with sudo"
 [[ -f "$WIKI_DIR/compose.yaml" ]] || die "no $WIKI_DIR/compose.yaml: install the wiki first, or set WIKI_DIR"
+[[ -f "$KIT/SHA256SUMS" ]] || die "the kit has no SHA256SUMS"
+# The checksums cover what the kit was built with; files unsealed from it, or parts removed after, are skipped.
+(cd "$KIT" && sha256sum -c --quiet --ignore-missing SHA256SUMS) || die "a file in the kit is damaged (SHA256SUMS): copy the kit again"
+shopt -s nullglob
+sealed=("$KIT"/data.tar.gpg.part-*)
+shopt -u nullglob
+if [[ ${#sealed[@]} -gt 0 && ! -f "$KIT/wiki.dump" ]]; then
+  say "Unsealing the kit"
+  kit_free="$(df --output=avail -BG "$KIT" | tail -1 | tr -dc 0-9)"
+  [[ "$kit_free" -ge 8 ]] || die "$KIT has ${kit_free} GB free; unsealing needs 8: copy the kit somewhere roomier, e.g. /opt"
+  pg_image="$(sed -nE 's/^[[:space:]]*image:[[:space:]]*["'\'']?([^"'\''[:space:]]*postgres[^"'\''[:space:]]*).*/\1/p' "$WIKI_DIR/compose.yaml" | head -1)"
+  [[ -n "$pg_image" ]] || die "no Postgres image named in $WIKI_DIR/compose.yaml"
+  secret_dir="$(mktemp -d)"; trap 'rm -rf "$secret_dir"' EXIT
+  for try in 1 2 3; do
+    read -rs -p "    Passphrase (as given with the kit; dashes optional): " phrase </dev/tty; echo
+    # -> Typed with or without dashes, in any spacing: put it back in its 4-character groups.
+    phrase="$(printf '%s' "$phrase" | tr -dc 'A-Za-z0-9' | sed 's/.\{4\}/&-/g; s/-$//')"
+    ( umask 077; printf '%s' "$phrase" > "$secret_dir/pass" )
+    if cat "${sealed[@]}" | docker run --rm -i --network none -v "$secret_dir/pass:/pass:ro" --entrypoint sh "$pg_image" -c \
+         'mkdir -p /tmp/g && gpg --homedir /tmp/g --batch --quiet --pinentry-mode loopback --passphrase-file /pass -d 2>/dev/null' \
+       | tar -x -C "$KIT" wiki.dump manifest.txt import.conf; then
+      break
+    fi
+    rm -f "$KIT/wiki.dump" "$KIT/manifest.txt" "$KIT/import.conf"
+    [[ $try -lt 3 ]] || die "could not decrypt: wrong passphrase, or a damaged part"
+    echo "    That did not decrypt; try again."
+  done
+  rm -rf "$secret_dir"
+  ok "data decrypted"
+  shopt -s nullglob
+  for first in "$KIT"/wiki-*.tar.part-00; do
+    out="${first%.part-00}"
+    [[ -f "$out" ]] || { cat "${out}".part-* > "$out.joining" && mv "$out.joining" "$out"; }
+    ok "image joined: $(basename "$out")"
+  done
+  shopt -u nullglob
+fi
 for f in wiki.dump manifest.txt SHA256SUMS; do [[ -f "$KIT/$f" ]] || die "the kit has no $f"; done
 shopt -s nullglob
 tars=("$KIT"/wiki-*.tar)
@@ -43,7 +85,6 @@ DISABLE_ACCOUNTS=""
 [[ -f "$KIT/import.conf" ]] && . "$KIT/import.conf"
 
 say "Checking the kit"
-(cd "$KIT" && sha256sum -c --quiet SHA256SUMS) || die "a file on the stick is damaged (SHA256SUMS): copy the kit again"
 ok "checksums"
 root_dir="$(docker info -f '{{.DockerRootDir}}')"
 free_gb="$(df --output=avail -BG "$root_dir" | tail -1 | tr -dc 0-9)"
@@ -172,8 +213,17 @@ select count(*) from carry;
 commit;
 SQL
 } | psql_in -d wiki -v sid="$local_id" | tail -1)"
-psql_in -d postgres <<<'drop database wiki_before with (force);'
 ok "${carried:-0} of this server's own accounts carried over (their passwords and groups unchanged)"
+# The wiki's signing keys and session secret are this server's own, made when it was installed: the kit's copy
+# has none (or the source's, from an older kit), so put this server's back. They never appear on a command line.
+[[ "$(psql_in -d wiki_before <<<"select count(*) from wiki.settings where key = 'auth' and value ? 'certs' and value ? 'secret'")" == 1 ]] \
+  || die "the backup has no signing keys to put back; roll back with the commands in the README"
+keys="$(psql_in -d wiki_before <<<"select jsonb_build_object('certs', value->'certs', 'secret', value->'secret') from wiki.settings where key = 'auth'")"
+[[ "$keys" != *'$k$'* ]] || die "unexpected text in the backup's keys"
+printf "update wiki.settings set value = value || \$k\$%s\$k\$::jsonb where key = 'auth';\n" "$keys" | psql_in -d wiki
+unset keys
+psql_in -d postgres <<<'drop database wiki_before with (force);'
+ok "this server's own signing keys and session secret kept"
 
 say "5/6 Starting the wiki"
 compose up -d >/dev/null
