@@ -28,6 +28,9 @@
 #   WIKI_PASS_LOCK      a flock file the source's sync jobs hold; waited for, held while dumping
 #   DISABLE_ACCOUNTS    accounts to switch off on the target, |-separated (ARES-J: its service and VGA accounts)
 #   SOURCE_NAME         a line for the manifest
+#   SOURCE_HOST         the source's own address: page links to it are pointed at SITE_NAME   [wiki.tac-t.dev]
+#   SITE_NAME, SITE_IP  the target's name and address, if known: links, certificate and /etc/hosts (see import.sh).
+#                       They go only into import.conf, which --sealed encrypts.
 set -euo pipefail
 
 OUT="${1:?usage: tools/build-transfer-kit.sh OUT_DIR [amd64|arm64]}"
@@ -41,6 +44,8 @@ WIKI_VERSION="${WIKI_VERSION:-3.8.1}"
 LOCK="${WIKI_PASS_LOCK:-/tmp/ares-wiki-pass.lock}"
 DISABLE_ACCOUNTS="${DISABLE_ACCOUNTS-ARES-J Services|Gemma|hubadmin|sannyboi|vga-frenchy}"
 SOURCE_NAME="${SOURCE_NAME:-ARES-J wiki}"
+SOURCE_HOST="${SOURCE_HOST-wiki.tac-t.dev}"
+SITE_NAME="${SITE_NAME:-}"; SITE_IP="${SITE_IP:-}"
 KIT="$OUT/wiki-transfer-$(date -u +%Y%m%d)"
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 
@@ -114,7 +119,8 @@ say "Scripts and checksums"
 cp "$TOOLS/import-dump.sh" "$KIT/import.sh"
 cp "$TOOLS/survey.sh" "$KIT/survey.sh"
 # The source's service accounts: switched off on the target (people get fresh passwords).
-printf 'DISABLE_ACCOUNTS=%q\n' "$DISABLE_ACCOUNTS" > "$KIT/import.conf"
+printf 'DISABLE_ACCOUNTS=%q\nSOURCE_HOST=%q\nSITE_NAME=%q\nSITE_IP=%q\n' \
+  "$DISABLE_ACCOUNTS" "$SOURCE_HOST" "$SITE_NAME" "$SITE_IP" > "$KIT/import.conf"
 cat > "$KIT/README.txt" <<EOF
 Wiki transfer kit ($SOURCE_NAME), built $(date -u +%F) for a wiki-js-deployable server, Ubuntu 24.04 $ARCH.
 

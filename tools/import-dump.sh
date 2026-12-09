@@ -17,6 +17,9 @@
 #      server's own accounts carried over from the backup, with their own passwords and groups, and this
 #      server's own signing keys and session secret put back (the kit carries none)
 #   5. starts the wiki, waits for it to be healthy, and compares its counts with manifest.txt
+#      If import.conf names this server (SITE_NAME, SITE_IP): page links to the source's address (SOURCE_HOST) are
+#      pointed at SITE_NAME, a self-signed certificate gains SITE_NAME and SITE_IP, and SITE_NAME is added to
+#      /etc/hosts when DNS does not know it (a DNS record that says another address is reported, not overridden)
 #   6. runs survey.sh, so the stick carries the result back
 #
 # Options, as environment variables: WIKI_DIR (default /opt/wikijs), MIN_FREE_GB (default 15).
@@ -30,6 +33,7 @@ TS="$(date -u +%Y%m%dT%H%M%SZ)"
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok() { printf '    ok  %s\n' "$*"; }
+warn() { printf '    !!  %s\n' "$*"; }
 die() { printf '\033[1;31mimport: %s\033[0m\n' "$*" >&2; exit 1; }
 compose() { (cd "$WIKI_DIR" && docker compose "$@"); }
 # psql in the db container as the wiki role (a superuser there); SQL on stdin, so psql variables work.
@@ -80,9 +84,13 @@ shopt -s nullglob
 tars=("$KIT"/wiki-*.tar)
 shopt -u nullglob
 [[ ${#tars[@]} -eq 1 ]] || die "the kit needs exactly one wiki-*.tar image file"
-DISABLE_ACCOUNTS=""
+DISABLE_ACCOUNTS=""; SITE_NAME=""; SITE_IP=""; SOURCE_HOST=""
+HOSTS_FILE="${HOSTS_FILE:-/etc/hosts}"
 # shellcheck source=/dev/null
 [[ -f "$KIT/import.conf" ]] && . "$KIT/import.conf"
+[[ -z "$SITE_NAME" || "$SITE_NAME" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || die "import.conf: SITE_NAME is not a host name"
+[[ -z "$SITE_IP" || "$SITE_IP" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || die "import.conf: SITE_IP is not an IPv4 address"
+[[ -z "$SOURCE_HOST" || "$SOURCE_HOST" =~ ^[A-Za-z0-9.-]+$ ]] || die "import.conf: SOURCE_HOST is not a host name"
 
 say "Checking the kit"
 ok "checksums"
@@ -225,6 +233,55 @@ unset keys
 psql_in -d postgres <<<'drop database wiki_before with (force);'
 ok "this server's own signing keys and session secret kept"
 
+if [[ -n "$SITE_NAME" ]]; then
+  say "Addressing it as $SITE_NAME${SITE_IP:+ ($SITE_IP)}"
+  if [[ -n "$SOURCE_HOST" ]]; then
+    n="$(psql_in -d wiki -v src="$SOURCE_HOST" -v dst="$SITE_NAME" <<'SQL'
+with u as (update wiki.pages set
+  content = replace(replace(content, 'https://' || :'src', 'https://' || :'dst'), 'http://' || :'src', 'https://' || :'dst'),
+  render = replace(replace(render, 'https://' || :'src', 'https://' || :'dst'), 'http://' || :'src', 'https://' || :'dst')
+  where content like '%://' || :'src' || '%' or render like '%://' || :'src' || '%' returning 1)
+select count(*) from u;
+SQL
+)"
+    ok "links to $SOURCE_HOST now point here: $n pages"
+  fi
+  crt="$WIKI_DIR/tls/wiki.crt"; key="$WIKI_DIR/tls/wiki.key"
+  if [[ -f "$crt" ]]; then
+    san="$(openssl x509 -in "$crt" -noout -ext subjectAltName 2>/dev/null || true)"
+    missing=""
+    [[ "$san" == *"DNS:$SITE_NAME"* ]] || missing+=" $SITE_NAME"
+    [[ -z "$SITE_IP" || "$san" =~ IP\ Address:${SITE_IP//./\\.}(,|$) ]] || missing+=" $SITE_IP"
+    if [[ -z "$missing" ]]; then
+      ok "the certificate already names$([[ -n $SITE_IP ]] && echo " $SITE_NAME and $SITE_IP" || echo " $SITE_NAME")"
+    elif [[ "$(openssl x509 -in "$crt" -noout -subject | cut -d= -f2-)" == "$(openssl x509 -in "$crt" -noout -issuer | cut -d= -f2-)" ]]; then
+      # -> install.sh's own self-signed certificate: make it again with the same recipe, naming this address too.
+      cp -p "$crt" "$crt.before-import-$TS"; cp -p "$key" "$key.before-import-$TS"
+      newsan="DNS:$SITE_NAME,DNS:$(hostname),DNS:localhost,IP:127.0.0.1${SITE_IP:+,IP:$SITE_IP}"
+      for ip in $(hostname -I); do [[ "$ip" == "$SITE_IP" ]] || newsan+=",IP:$ip"; done
+      openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-384 -nodes -days 1825 -subj "/CN=$SITE_NAME" \
+        -addext "subjectAltName=$newsan" -keyout "$key.new" -out "$crt.new" 2>/dev/null || die "could not make a certificate"
+      chmod --reference="$key" "$key.new"; chmod --reference="$crt" "$crt.new"
+      mv "$key.new" "$key"; mv "$crt.new" "$crt"
+      ok "new self-signed certificate for $SITE_NAME${SITE_IP:+ and $SITE_IP} (the old one kept as *.before-import-$TS)"
+    else
+      warn "the certificate (not self-signed) does not name$missing: ask its issuer for one that does"
+    fi
+  fi
+  if [[ -n "$SITE_IP" ]]; then
+    have="$(getent ahostsv4 "$SITE_NAME" | awk 'NR == 1 { print $1 }' || true)"
+    if [[ "$have" == "$SITE_IP" ]]; then
+      ok "$SITE_NAME resolves to $SITE_IP"
+    elif [[ -z "$have" ]]; then
+      printf '%s %s   # the wiki, added by import.sh %s\n' "$SITE_IP" "$SITE_NAME" "$TS" >> "$HOSTS_FILE"
+      ok "DNS does not know $SITE_NAME: added '$SITE_IP $SITE_NAME' to $HOSTS_FILE (add a DNS A record so other machines find it)"
+    else
+      warn "$SITE_NAME resolves to $have, not $SITE_IP: correct the DNS record ($HOSTS_FILE not changed)"
+    fi
+    [[ " $(hostname -I) " == *" $SITE_IP "* ]] || warn "$SITE_IP is not an address of this server ($(hostname -I | xargs))"
+  fi
+fi
+
 say "5/6 Starting the wiki"
 compose up -d >/dev/null
 healthy=""
@@ -245,6 +302,11 @@ done
 port="$(sed -n 's/^WIKI_HTTPS_PORT=//p' "$WIKI_DIR/.env" 2>/dev/null | tail -1)"
 code="$(curl -ks -o /dev/null -w '%{http_code}' "https://127.0.0.1:${port:-443}/_api/sites/current" || true)"
 [[ "$code" == 200 ]] && ok "https answers 200" || { echo "    !!  https://127.0.0.1:${port:-443} answered $code"; bad=1; }
+if [[ -n "$SITE_NAME" ]]; then
+  url="https://$SITE_NAME$([[ "${port:-443}" == 443 ]] || echo ":$port")"
+  code="$(curl -ks -o /dev/null -w '%{http_code}' ${SITE_IP:+--resolve "$SITE_NAME:${port:-443}:$SITE_IP"} "$url/_api/sites/current" || true)"
+  [[ "$code" == 200 ]] && ok "$url${SITE_IP:+ (at $SITE_IP)} answers 200" || { warn "$url answered $code"; bad=1; }
+fi
 
 say "6/6 Survey"
 [[ -f "$KIT/survey.sh" ]] && WIKI_DIR="$WIKI_DIR" bash "$KIT/survey.sh" || echo "    (no survey.sh in the kit)"
