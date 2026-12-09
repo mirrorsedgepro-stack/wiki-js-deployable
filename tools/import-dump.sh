@@ -1,0 +1,213 @@
+#!/usr/bin/env bash
+# Replace this server's wiki with another Wiki.js's data: its database dump, run under the same Wiki.js image.
+#
+#   sudo bash import.sh            # from the transfer kit's folder (wiki.dump, wiki-*.tar, manifest.txt, SHA256SUMS)
+#
+# What it does, in order (it stops at the first failure; nothing is overwritten before step 1 succeeds):
+#   1. backs up this wiki: WIKI_DIR/backup-before-import-<time>.dump and compose.yaml.before-import-<time>
+#   2. loads the kit's Wiki.js image (it must be this host's architecture) and points compose.yaml at it
+#   3. replaces the database with the kit's dump
+#   4. adjusts it for this server: GitLab/OIDC sign-in off; the source's API keys, tokens and sessions removed;
+#      the accounts in import.conf's DISABLE_ACCOUNTS switched off; every other person in the copy given a fresh
+#      local password they must change at first sign-in, saved to WIKI_DIR/LOGINS.txt (root only); then this
+#      server's own accounts carried over from the backup, with their own passwords and groups
+#   5. starts the wiki, waits for it to be healthy, and compares its counts with manifest.txt
+#   6. runs survey.sh, so the stick carries the result back
+#
+# Options, as environment variables: WIKI_DIR (default /opt/wikijs), MIN_FREE_GB (default 15).
+# Re-running replaces the wiki again: anything changed on it since the last import is lost (the backup keeps it).
+set -euo pipefail
+
+WIKI_DIR="${WIKI_DIR:-/opt/wikijs}"
+MIN_FREE_GB="${MIN_FREE_GB:-15}"
+KIT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TS="$(date -u +%Y%m%dT%H%M%SZ)"
+
+say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
+ok() { printf '    ok  %s\n' "$*"; }
+die() { printf '\033[1;31mimport: %s\033[0m\n' "$*" >&2; exit 1; }
+compose() { (cd "$WIKI_DIR" && docker compose "$@"); }
+# psql in the db container as the wiki role (a superuser there); SQL on stdin, so psql variables work.
+psql_in() { compose exec -T db psql -X -q -v ON_ERROR_STOP=1 -U wiki -At "$@"; }
+manifest() { sed -n "s/^$1=//p" "$KIT/manifest.txt" | head -1; }
+
+[[ $EUID -eq 0 ]] || die "run it with sudo"
+[[ -f "$WIKI_DIR/compose.yaml" ]] || die "no $WIKI_DIR/compose.yaml: install the wiki first, or set WIKI_DIR"
+for f in wiki.dump manifest.txt SHA256SUMS; do [[ -f "$KIT/$f" ]] || die "the kit has no $f"; done
+shopt -s nullglob
+tars=("$KIT"/wiki-*.tar)
+shopt -u nullglob
+[[ ${#tars[@]} -eq 1 ]] || die "the kit needs exactly one wiki-*.tar image file"
+DISABLE_ACCOUNTS=""
+# shellcheck source=/dev/null
+[[ -f "$KIT/import.conf" ]] && . "$KIT/import.conf"
+
+say "Checking the kit"
+(cd "$KIT" && sha256sum -c --quiet SHA256SUMS) || die "a file on the stick is damaged (SHA256SUMS): copy the kit again"
+ok "checksums"
+root_dir="$(docker info -f '{{.DockerRootDir}}')"
+free_gb="$(df --output=avail -BG "$root_dir" | tail -1 | tr -dc 0-9)"
+[[ "$free_gb" -ge "$MIN_FREE_GB" ]] || die "$root_dir has ${free_gb} GB free; it needs $MIN_FREE_GB"
+ok "${free_gb} GB free in $root_dir"
+echo "    from: $(manifest source)   wiki $(manifest wiki_version)   pages $(manifest pages)   assets $(manifest assets)"
+
+say "1/6 Backing up this wiki first"
+compose up -d db >/dev/null
+for _ in $(seq 60); do compose exec -T db pg_isready -q -h 127.0.0.1 -U wiki -d wiki && break; sleep 2; done
+# A run that stopped part-way has already switched compose.yaml to the kit's image: its backup is the wiki as it
+# was before any import, so keep using it rather than backing up a half-imported database.
+prev="$(find "$WIKI_DIR" -maxdepth 1 -name 'backup-before-import-*.dump' -printf '%T@ %p\n' | sort -n | tail -1 | cut -d' ' -f2-)"
+if [[ -n "$prev" ]] && grep -qE "image:[[:space:]]*wikijs-offline/wiki:$(manifest wiki_version)([[:space:]]|$)" "$WIKI_DIR/compose.yaml"; then
+  backup="$prev"
+  compose_before="$(find "$WIKI_DIR" -maxdepth 1 -name 'compose.yaml.before-import-*' -printf '%T@ %p\n' | sort -n | tail -1 | cut -d' ' -f2-)"
+  ok "an import already ran here: keeping the wiki's earlier backup $backup"
+else
+  backup="$WIKI_DIR/backup-before-import-$TS.dump"
+  compose exec -T db pg_dump -U wiki -d wiki -Fc > "$backup" || die "the backup failed; nothing was changed"
+  chmod 600 "$backup"
+  compose_before="$WIKI_DIR/compose.yaml.before-import-$TS"
+  cp -p "$WIKI_DIR/compose.yaml" "$compose_before"
+  ok "$backup ($(du -h "$backup" | cut -f1))"
+fi
+
+say "2/6 Loading the Wiki.js image"
+tag="$(docker load -i "${tars[0]}" | sed -n 's/^Loaded image: //p' | tail -1)"
+[[ -n "$tag" ]] || die "docker load named no image"
+img_arch="$(docker image inspect -f '{{.Architecture}}' "$tag")"
+host_arch="$(dpkg --print-architecture 2>/dev/null || uname -m)"
+[[ "$img_arch" == "$host_arch" ]] || die "the image is for $img_arch, this server is $host_arch: build the kit for $host_arch"
+sed -i -E "s#^([[:space:]]*image:[[:space:]]*)wikijs-offline/wiki:[^[:space:]]+#\1$tag#" "$WIKI_DIR/compose.yaml"
+grep -q "image: $tag" "$WIKI_DIR/compose.yaml" || die "could not point compose.yaml's wiki service at $tag"
+ok "$tag ($img_arch)"
+
+say "3/6 Replacing the database ($(du -h "$KIT/wiki.dump" | cut -f1); takes a few minutes)"
+compose stop web wiki >/dev/null
+psql_in -d postgres <<'SQL'
+set client_min_messages = warning;
+drop database if exists wiki with (force);
+create database wiki owner wiki encoding 'UTF8' template template0;
+SQL
+db_id="$(compose ps -q db)"
+docker cp "$KIT/wiki.dump" "$db_id:/tmp/wiki.dump"
+compose exec -T db pg_restore -U wiki --no-owner --no-acl -j 4 -d wiki /tmp/wiki.dump || die "pg_restore failed: roll back with the commands below the summary"
+compose exec -T db rm -f /tmp/wiki.dump
+ok "restored"
+
+say "4/6 Adjusting it for this server"
+psql_in -d wiki -v disable="$DISABLE_ACCOUNTS" <<'SQL'
+begin;
+-- The source's GitLab (OIDC) sign-in cannot be reached from here: switch it off and take it off the login screen.
+update wiki.authentication set "isEnabled" = false where module = 'oidc';
+update wiki.sites set config = jsonb_set(config, '{authStrategies}', coalesce((
+  select jsonb_agg(e) from jsonb_array_elements(config->'authStrategies') e
+  where e->>'id' in (select id::text from wiki.authentication where "isEnabled")), '[]'::jsonb));
+-- The source's credentials do not belong here.
+delete from wiki."apiKeys";
+delete from wiki."personalTokens";
+delete from wiki.sessions;
+-- Its service accounts, by name (import.conf).
+update wiki.users set "isActive" = false where name = any(string_to_array(:'disable', '|'));
+commit;
+SQL
+local_id="$(psql_in -d wiki <<<"select id from wiki.authentication where module = 'local' and \"isEnabled\" limit 1")"
+[[ -n "$local_id" ]] || die "the local sign-in strategy is missing or off"
+logins="$WIKI_DIR/LOGINS.txt"
+( umask 077; printf 'Wiki logins made by import.sh %s. Each must choose a new password at first sign-in.\nHand them out, then delete this file.\n\n' "$TS" > "$logins" )
+mapfile -t people < <(psql_in -d wiki <<<"select id || '|' || email || '|' || name from wiki.users where \"isActive\" and not \"isSystem\" order by name")
+for row in "${people[@]}"; do
+  IFS='|' read -r uid email name <<<"$row"
+  # No early-closing pipe here: under pipefail a reader that stops early fails the whole line.
+  pass="$(head -c 96 /dev/urandom | base64 -w0 | tr -dc 'A-HJ-NP-Za-km-z2-9')"
+  pass="${pass:0:20}"
+  [[ ${#pass} -eq 20 ]] || die "could not make a password"
+  # Wiki.js's own bcryptjs and cost (models/users.ts); the password goes on stdin, never on a command line.
+  hash="$(printf '%s' "$pass" | docker run --rm -i --network none --entrypoint node "$tag" -e \
+    "const b=require('/wiki/backend/node_modules/bcryptjs');let s='';process.stdin.on('data',d=>s+=d).on('end',()=>process.stdout.write(b.hashSync(s,12)))")"
+  [[ "$hash" == \$2* ]] || die "could not hash a password for $name"
+  psql_in -d wiki -v uid="$uid" -v sid="$local_id" -v h="$hash" <<'SQL'
+update wiki.users set auth = auth || jsonb_build_object(:'sid',
+  jsonb_build_object('tfaSecret', '', 'tfaIsActive', false, 'tfaRequired', false, 'restrictLogin', false)
+  || coalesce(auth->:'sid', '{}'::jsonb)
+  || jsonb_build_object('password', :'h', 'mustChangePwd', true))
+where id = :'uid';
+SQL
+  printf '%-20s %-36s %s\n' "$name" "$email" "$pass" >> "$logins"
+done
+ok "GitLab sign-in off; source keys, tokens and sessions removed; ${#people[@]} people given fresh passwords"
+[[ -n "$DISABLE_ACCOUNTS" ]] && ok "switched off: ${DISABLE_ACCOUNTS//|/, }"
+
+# This server's own accounts come back from the backup, with their passwords and groups (matched by name).
+# One whose email or id the copy already has is left out; a clashing handle or external id is dropped.
+psql_in -d postgres <<'SQL'
+set client_min_messages = warning;
+drop database if exists wiki_before with (force);
+create database wiki_before owner wiki encoding 'UTF8' template template0;
+SQL
+docker cp "$backup" "$db_id:/tmp/before.dump"
+compose exec -T db pg_restore -U wiki --no-owner --no-acl -d wiki_before /tmp/before.dump || die "could not read the backup back"
+compose exec -T db rm -f /tmp/before.dump
+before_json="$(psql_in -d wiki_before <<'SQL'
+select coalesce(json_agg(json_build_object(
+  'u', to_jsonb(u) - 'auth',
+  'local', u.auth -> (select id::text from wiki.authentication where module = 'local' limit 1),
+  'groups', (select coalesce(json_agg(g.name), '[]') from wiki."userGroups" ug join wiki.groups g on g.id = ug."groupId" where ug."userId" = u.id))), '[]')
+from wiki.users u where not u."isSystem";
+SQL
+)"
+[[ "$before_json" != *'$j$'* ]] || die "unexpected text in the backup's accounts"
+carried="$( { printf '%s\n' 'begin;' \
+  "create temp table carry as select x->'u' u, x->'local' loc, x->'groups' grps from jsonb_array_elements(\$j\$${before_json}\$j\$::jsonb) x;"
+  cat <<'SQL'
+delete from carry c where exists (select 1 from wiki.users w where lower(w.email) = lower(c.u->>'email') or w.id::text = c.u->>'id');
+insert into wiki.users
+select (jsonb_populate_record(null::wiki.users, c.u || jsonb_build_object(
+  'auth', case when jsonb_typeof(c.loc) = 'object' then jsonb_build_object(:'sid', c.loc) else '{}'::jsonb end,
+  'handle', case when exists (select 1 from wiki.users w where lower(w.handle) = lower(c.u->>'handle')) then null else c.u->'handle' end,
+  'externalId', case when exists (select 1 from wiki.users w where w."externalId" = c.u->>'externalId') then null else c.u->'externalId' end))).*
+from carry c;
+insert into wiki."userGroups" ("userId", "groupId")
+select (c.u->>'id')::uuid, g.id from carry c cross join jsonb_array_elements_text(c.grps) n join wiki.groups g on g.name = n
+on conflict do nothing;
+select count(*) from carry;
+commit;
+SQL
+} | psql_in -d wiki -v sid="$local_id" | tail -1)"
+psql_in -d postgres <<<'drop database wiki_before with (force);'
+ok "${carried:-0} of this server's own accounts carried over (their passwords and groups unchanged)"
+
+say "5/6 Starting the wiki"
+compose up -d >/dev/null
+healthy=""
+for _ in $(seq 100); do
+  states="$(compose ps --format '{{.Service}}={{.Health}}')"
+  if ! grep -qv '=healthy$' <<<"$states" && [[ $(wc -l <<<"$states") -ge 3 ]]; then healthy=1; break; fi
+  sleep 3
+done
+[[ -n "$healthy" ]] || { compose ps; die "not healthy after 5 minutes: see 'docker compose logs wiki' in $WIKI_DIR"; }
+ok "all services healthy"
+bad=0
+for t in pages assets users blocks; do
+  have="$(psql_in -d wiki <<<"select count(*) from wiki.$t")"
+  want="$(manifest "$t")"
+  [[ $t == users && -n "$want" ]] && want=$((want + ${carried:-0}))
+  if [[ -n "$want" && "$have" != "$want" ]]; then echo "    !!  $t: $have here, $want in the kit"; bad=1; else ok "$t: $have"; fi
+done
+port="$(sed -n 's/^WIKI_HTTPS_PORT=//p' "$WIKI_DIR/.env" 2>/dev/null | tail -1)"
+code="$(curl -ks -o /dev/null -w '%{http_code}' "https://127.0.0.1:${port:-443}/_api/sites/current" || true)"
+[[ "$code" == 200 ]] && ok "https answers 200" || { echo "    !!  https://127.0.0.1:${port:-443} answered $code"; bad=1; }
+
+say "6/6 Survey"
+[[ -f "$KIT/survey.sh" ]] && WIKI_DIR="$WIKI_DIR" bash "$KIT/survey.sh" || echo "    (no survey.sh in the kit)"
+
+cat <<DONE
+
+$( [[ $bad -eq 0 ]] && echo "Done." || echo "Done, with the warnings above." )
+  Logins:  sudo cat $logins        (hand them out, then delete it)
+  Backup:  $backup
+
+To roll back to the wiki as it was:
+  cd $WIKI_DIR && sudo cp ${compose_before:-compose.yaml.before-import-<time>} compose.yaml && sudo docker compose stop web wiki
+  sudo docker compose exec -T db psql -U wiki -d postgres -c 'drop database wiki with (force)' -c "create database wiki owner wiki encoding 'UTF8' template template0"
+  sudo docker compose cp $backup db:/tmp/b.dump && sudo docker compose exec -T db pg_restore -U wiki --no-owner --no-acl -d wiki /tmp/b.dump
+  sudo docker compose up -d
+DONE
