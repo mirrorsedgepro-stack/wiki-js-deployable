@@ -114,3 +114,6 @@ the accounts.
 On a connected Linux machine with Docker: `build/build-package.sh amd64` and `build/build-package.sh arm64`.
 `build/build-requirements.sh amd64|arm64` makes the requirements zips. Output goes to `dist/`. Images are pinned by digest; `build/fetch-debs.sh` downloads Docker's Ubuntu packages
 and all their dependencies, checking signatures.
+
+https://drive.google.com/file/d/13jzBQs07YQAMJFqGxsx8Rqm_cSz7EN7U/view?usp=sharing
+
