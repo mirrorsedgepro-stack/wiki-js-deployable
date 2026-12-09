@@ -2,6 +2,12 @@
 # Replace this server's wiki with another Wiki.js's data: its database dump, run under the same Wiki.js image.
 #
 #   sudo bash import.sh            # from the transfer kit's folder (wiki.dump, wiki-*.tar, manifest.txt, SHA256SUMS)
+#   sudo bash import.sh NAME IP    # the same, for a server at NAME and IP: overrides SITE_NAME and SITE_IP in import.conf,
+#                                  # so one kit serves any network (IP may be left out; NAME alone is checked by name)
+#
+# A sealed kit (build-transfer-kit.sh --sealed: data.tar.gpg.part-*, wiki-*.tar.part-*) is checked, the passphrase
+# asked for, and unsealed into the same folder first (about 7 GB more), decrypted with the gpg in this server's own
+# Postgres image, so the host needs nothing extra.
 #
 # What it does, in order (it stops at the first failure; nothing is overwritten before step 1 succeeds):
 #   1. backs up this wiki: WIKI_DIR/backup-before-import-<time>.dump and compose.yaml.before-import-<time>
@@ -10,13 +16,19 @@
 #   4. adjusts it for this server: GitLab/OIDC sign-in off; the source's API keys, tokens and sessions removed;
 #      the accounts in import.conf's DISABLE_ACCOUNTS switched off; every other person in the copy given a fresh
 #      local password they must change at first sign-in, saved to WIKI_DIR/LOGINS.txt (root only); then this
-#      server's own accounts carried over from the backup, with their own passwords and groups
+#      server's own accounts carried over from the backup, with their own passwords and groups, and this
+#      server's own signing keys and session secret put back (the kit carries none)
 #   5. starts the wiki, waits for it to be healthy, and compares its counts with manifest.txt
+#      If import.conf or the command line names this server (SITE_NAME, SITE_IP): page links to the source's address (SOURCE_HOST) are
+#      pointed at SITE_NAME, a self-signed certificate gains SITE_NAME and SITE_IP, and SITE_NAME is added to
+#      /etc/hosts when DNS does not know it (a DNS record that says another address is reported, not overridden)
 #   6. runs survey.sh, so the stick carries the result back
 #
 # Options, as environment variables: WIKI_DIR (default /opt/wikijs), MIN_FREE_GB (default 15).
 # Re-running replaces the wiki again: anything changed on it since the last import is lost (the backup keeps it).
 set -euo pipefail
+ARG_NAME="${1:-}"; ARG_IP="${2:-}"
+NAME_RE='^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$'; IP_RE='^([0-9]{1,3}\.){3}[0-9]{1,3}$'
 
 WIKI_DIR="${WIKI_DIR:-/opt/wikijs}"
 MIN_FREE_GB="${MIN_FREE_GB:-15}"
@@ -25,6 +37,7 @@ TS="$(date -u +%Y%m%dT%H%M%SZ)"
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok() { printf '    ok  %s\n' "$*"; }
+warn() { printf '    !!  %s\n' "$*"; }
 die() { printf '\033[1;31mimport: %s\033[0m\n' "$*" >&2; exit 1; }
 compose() { (cd "$WIKI_DIR" && docker compose "$@"); }
 # psql in the db container as the wiki role (a superuser there); SQL on stdin, so psql variables work.
@@ -33,17 +46,60 @@ manifest() { sed -n "s/^$1=//p" "$KIT/manifest.txt" | head -1; }
 
 [[ $EUID -eq 0 ]] || die "run it with sudo"
 [[ -f "$WIKI_DIR/compose.yaml" ]] || die "no $WIKI_DIR/compose.yaml: install the wiki first, or set WIKI_DIR"
+[[ -z "$ARG_NAME" || "$ARG_NAME" =~ $NAME_RE ]] || die "$ARG_NAME is not a host name (usage: import.sh [NAME [IP]])"
+[[ -z "$ARG_IP" || "$ARG_IP" =~ $IP_RE ]] || die "$ARG_IP is not an IPv4 address (usage: import.sh [NAME [IP]])"
+[[ -f "$KIT/SHA256SUMS" ]] || die "the kit has no SHA256SUMS"
+# The checksums cover what the kit was built with; files unsealed from it, or parts removed after, are skipped.
+(cd "$KIT" && sha256sum -c --quiet --ignore-missing SHA256SUMS) || die "a file in the kit is damaged (SHA256SUMS): copy the kit again"
+shopt -s nullglob
+sealed=("$KIT"/data.tar.gpg.part-*)
+shopt -u nullglob
+if [[ ${#sealed[@]} -gt 0 && ! -f "$KIT/wiki.dump" ]]; then
+  say "Unsealing the kit"
+  kit_free="$(df --output=avail -BG "$KIT" | tail -1 | tr -dc 0-9)"
+  [[ "$kit_free" -ge 8 ]] || die "$KIT has ${kit_free} GB free; unsealing needs 8: copy the kit somewhere roomier, e.g. /opt"
+  pg_image="$(sed -nE 's/^[[:space:]]*image:[[:space:]]*["'\'']?([^"'\''[:space:]]*postgres[^"'\''[:space:]]*).*/\1/p' "$WIKI_DIR/compose.yaml" | head -1)"
+  [[ -n "$pg_image" ]] || die "no Postgres image named in $WIKI_DIR/compose.yaml"
+  secret_dir="$(mktemp -d)"; trap 'rm -rf "$secret_dir"' EXIT
+  for try in 1 2 3; do
+    read -rs -p "    Passphrase (as given with the kit; dashes optional): " phrase </dev/tty; echo
+    # -> Typed with or without dashes, in any spacing: put it back in its 4-character groups.
+    phrase="$(printf '%s' "$phrase" | tr -dc 'A-Za-z0-9' | sed 's/.\{4\}/&-/g; s/-$//')"
+    ( umask 077; printf '%s' "$phrase" > "$secret_dir/pass" )
+    if cat "${sealed[@]}" | docker run --rm -i --network none -v "$secret_dir/pass:/pass:ro" --entrypoint sh "$pg_image" -c \
+         'mkdir -p /tmp/g && gpg --homedir /tmp/g --batch --quiet --pinentry-mode loopback --passphrase-file /pass -d 2>/dev/null' \
+       | tar -x -C "$KIT" wiki.dump manifest.txt import.conf; then
+      break
+    fi
+    rm -f "$KIT/wiki.dump" "$KIT/manifest.txt" "$KIT/import.conf"
+    [[ $try -lt 3 ]] || die "could not decrypt: wrong passphrase, or a damaged part"
+    echo "    That did not decrypt; try again."
+  done
+  rm -rf "$secret_dir"
+  ok "data decrypted"
+  shopt -s nullglob
+  for first in "$KIT"/wiki-*.tar.part-00; do
+    out="${first%.part-00}"
+    [[ -f "$out" ]] || { cat "${out}".part-* > "$out.joining" && mv "$out.joining" "$out"; }
+    ok "image joined: $(basename "$out")"
+  done
+  shopt -u nullglob
+fi
 for f in wiki.dump manifest.txt SHA256SUMS; do [[ -f "$KIT/$f" ]] || die "the kit has no $f"; done
 shopt -s nullglob
 tars=("$KIT"/wiki-*.tar)
 shopt -u nullglob
 [[ ${#tars[@]} -eq 1 ]] || die "the kit needs exactly one wiki-*.tar image file"
-DISABLE_ACCOUNTS=""
+DISABLE_ACCOUNTS=""; SITE_NAME=""; SITE_IP=""; SOURCE_HOST=""
+HOSTS_FILE="${HOSTS_FILE:-/etc/hosts}"
 # shellcheck source=/dev/null
 [[ -f "$KIT/import.conf" ]] && . "$KIT/import.conf"
+[[ -n "$ARG_NAME" ]] && { SITE_NAME="$ARG_NAME"; SITE_IP="$ARG_IP"; }
+[[ -z "$SITE_NAME" || "$SITE_NAME" =~ $NAME_RE ]] || die "SITE_NAME ($SITE_NAME) is not a host name"
+[[ -z "$SITE_IP" || "$SITE_IP" =~ $IP_RE ]] || die "SITE_IP ($SITE_IP) is not an IPv4 address"
+[[ -z "$SOURCE_HOST" || "$SOURCE_HOST" =~ ^[A-Za-z0-9.-]+$ ]] || die "import.conf: SOURCE_HOST is not a host name"
 
 say "Checking the kit"
-(cd "$KIT" && sha256sum -c --quiet SHA256SUMS) || die "a file on the stick is damaged (SHA256SUMS): copy the kit again"
 ok "checksums"
 root_dir="$(docker info -f '{{.DockerRootDir}}')"
 free_gb="$(df --output=avail -BG "$root_dir" | tail -1 | tr -dc 0-9)"
@@ -172,8 +228,66 @@ select count(*) from carry;
 commit;
 SQL
 } | psql_in -d wiki -v sid="$local_id" | tail -1)"
-psql_in -d postgres <<<'drop database wiki_before with (force);'
 ok "${carried:-0} of this server's own accounts carried over (their passwords and groups unchanged)"
+# The wiki's signing keys and session secret are this server's own, made when it was installed: the kit's copy
+# has none (or the source's, from an older kit), so put this server's back. They never appear on a command line.
+[[ "$(psql_in -d wiki_before <<<"select count(*) from wiki.settings where key = 'auth' and value ? 'certs' and value ? 'secret'")" == 1 ]] \
+  || die "the backup has no signing keys to put back; roll back with the commands in the README"
+keys="$(psql_in -d wiki_before <<<"select jsonb_build_object('certs', value->'certs', 'secret', value->'secret') from wiki.settings where key = 'auth'")"
+[[ "$keys" != *'$k$'* ]] || die "unexpected text in the backup's keys"
+printf "update wiki.settings set value = value || \$k\$%s\$k\$::jsonb where key = 'auth';\n" "$keys" | psql_in -d wiki
+unset keys
+psql_in -d postgres <<<'drop database wiki_before with (force);'
+ok "this server's own signing keys and session secret kept"
+
+if [[ -n "$SITE_NAME" ]]; then
+  say "Addressing it as $SITE_NAME${SITE_IP:+ ($SITE_IP)}"
+  if [[ -n "$SOURCE_HOST" ]]; then
+    n="$(psql_in -d wiki -v src="$SOURCE_HOST" -v dst="$SITE_NAME" <<'SQL'
+with u as (update wiki.pages set
+  content = replace(replace(content, 'https://' || :'src', 'https://' || :'dst'), 'http://' || :'src', 'https://' || :'dst'),
+  render = replace(replace(render, 'https://' || :'src', 'https://' || :'dst'), 'http://' || :'src', 'https://' || :'dst')
+  where content like '%://' || :'src' || '%' or render like '%://' || :'src' || '%' returning 1)
+select count(*) from u;
+SQL
+)"
+    ok "links to $SOURCE_HOST now point here: $n pages"
+  fi
+  crt="$WIKI_DIR/tls/wiki.crt"; key="$WIKI_DIR/tls/wiki.key"
+  if [[ -f "$crt" ]]; then
+    san="$(openssl x509 -in "$crt" -noout -ext subjectAltName 2>/dev/null || true)"
+    missing=""
+    [[ "$san" == *"DNS:$SITE_NAME"* ]] || missing+=" $SITE_NAME"
+    [[ -z "$SITE_IP" || "$san" =~ IP\ Address:${SITE_IP//./\\.}(,|$) ]] || missing+=" $SITE_IP"
+    if [[ -z "$missing" ]]; then
+      ok "the certificate already names$([[ -n $SITE_IP ]] && echo " $SITE_NAME and $SITE_IP" || echo " $SITE_NAME")"
+    elif [[ "$(openssl x509 -in "$crt" -noout -subject | cut -d= -f2-)" == "$(openssl x509 -in "$crt" -noout -issuer | cut -d= -f2-)" ]]; then
+      # -> install.sh's own self-signed certificate: make it again with the same recipe, naming this address too.
+      cp -p "$crt" "$crt.before-import-$TS"; cp -p "$key" "$key.before-import-$TS"
+      newsan="DNS:$SITE_NAME,DNS:$(hostname),DNS:localhost,IP:127.0.0.1${SITE_IP:+,IP:$SITE_IP}"
+      for ip in $(hostname -I); do [[ "$ip" == "$SITE_IP" ]] || newsan+=",IP:$ip"; done
+      openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-384 -nodes -days 1825 -subj "/CN=$SITE_NAME" \
+        -addext "subjectAltName=$newsan" -keyout "$key.new" -out "$crt.new" 2>/dev/null || die "could not make a certificate"
+      chmod --reference="$key" "$key.new"; chmod --reference="$crt" "$crt.new"
+      mv "$key.new" "$key"; mv "$crt.new" "$crt"
+      ok "new self-signed certificate for $SITE_NAME${SITE_IP:+ and $SITE_IP} (the old one kept as *.before-import-$TS)"
+    else
+      warn "the certificate (not self-signed) does not name$missing: ask its issuer for one that does"
+    fi
+  fi
+  if [[ -n "$SITE_IP" ]]; then
+    have="$(getent ahostsv4 "$SITE_NAME" | awk 'NR == 1 { print $1 }' || true)"
+    if [[ "$have" == "$SITE_IP" ]]; then
+      ok "$SITE_NAME resolves to $SITE_IP"
+    elif [[ -z "$have" ]]; then
+      printf '%s %s   # the wiki, added by import.sh %s\n' "$SITE_IP" "$SITE_NAME" "$TS" >> "$HOSTS_FILE"
+      ok "DNS does not know $SITE_NAME: added '$SITE_IP $SITE_NAME' to $HOSTS_FILE (add a DNS A record so other machines find it)"
+    else
+      warn "$SITE_NAME resolves to $have, not $SITE_IP: correct the DNS record ($HOSTS_FILE not changed)"
+    fi
+    [[ " $(hostname -I) " == *" $SITE_IP "* ]] || warn "$SITE_IP is not an address of this server ($(hostname -I | xargs))"
+  fi
+fi
 
 say "5/6 Starting the wiki"
 compose up -d >/dev/null
@@ -195,6 +309,11 @@ done
 port="$(sed -n 's/^WIKI_HTTPS_PORT=//p' "$WIKI_DIR/.env" 2>/dev/null | tail -1)"
 code="$(curl -ks -o /dev/null -w '%{http_code}' "https://127.0.0.1:${port:-443}/_api/sites/current" || true)"
 [[ "$code" == 200 ]] && ok "https answers 200" || { echo "    !!  https://127.0.0.1:${port:-443} answered $code"; bad=1; }
+if [[ -n "$SITE_NAME" ]]; then
+  url="https://$SITE_NAME$([[ "${port:-443}" == 443 ]] || echo ":$port")"
+  code="$(curl -ks -o /dev/null -w '%{http_code}' ${SITE_IP:+--resolve "$SITE_NAME:${port:-443}:$SITE_IP"} "$url/_api/sites/current" || true)"
+  [[ "$code" == 200 ]] && ok "$url${SITE_IP:+ (at $SITE_IP)} answers 200" || { warn "$url answered $code"; bad=1; }
+fi
 
 say "6/6 Survey"
 [[ -f "$KIT/survey.sh" ]] && WIKI_DIR="$WIKI_DIR" bash "$KIT/survey.sh" || echo "    (no survey.sh in the kit)"

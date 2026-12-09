@@ -92,6 +92,11 @@ Then on this server, from the kit's folder:
     sudo bash import.sh
     sudo cat /opt/wikijs/LOGINS.txt
 
+To give the wiki this server's own address, add its DNS name and IP: `sudo bash import.sh wiki.example.net 10.0.0.5`.
+Links to the source's address are pointed at that name, a self-signed certificate is remade to name it, and the
+name is added to `/etc/hosts` if DNS does not know it yet. This overrides any address the kit was built with, so one
+kit can be imported on any network.
+
 `import.sh` does this, in order:
 1. Checks the files and the free space.
 2. Backs up this wiki to `/opt/wikijs/backup-before-import-<time>.dump`.
@@ -102,6 +107,21 @@ Then on this server, from the kit's folder:
 7. Carries this server's own accounts over from the backup, with their passwords and groups. It skips any whose email the copy already has.
 8. Starts the wiki and compares its counts with the kit's.
 9. Runs the survey.
+
+**When no USB stick can reach the server**, for example when the only connected machine is a virtual jump box
+that can download from GitHub but not sign in to it, build the kit with `--sealed`:
+
+    tools/build-transfer-kit.sh OUT amd64 --sealed     # passphrase -> OUT/wiki-transfer-<date>.passphrase
+
+The database, manifest and settings are encrypted (gpg, AES-256) and every large file is split into parts under
+GitHub's 2 GiB limit, so the kit can go on a public release. Without the passphrase it is unreadable. Pass the
+passphrase on separately, never with the kit. On the jump box, download every file of the release into one folder
+and copy it to the server (`scp -r`) into a folder with 15 GB free that you can write
+to without sudo, such as your home folder. Then `sudo bash import.sh` there
+checks the parts, asks for the passphrase and carries on as above. Delete the release once the import is done.
+
+Every kit, sealed or not, is cleaned before it is written. It carries no API keys, tokens, sessions, password
+hashes, sign-in or storage secrets, mail password, or the source wiki's own signing keys; the target keeps its own.
 
 If it stops part-way, fix what it says and run it again: it keeps using the first backup. At the end it prints the
 commands to roll back.
