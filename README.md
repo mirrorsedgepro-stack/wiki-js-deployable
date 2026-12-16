@@ -129,6 +129,28 @@ commands to roll back.
 Re-running a newer kit later replaces the wiki again, so changes made here since the last import are lost, apart from
 the accounts.
 
+## Keeping a copy up to date
+
+Continue using the full transfer procedure for installations. The delta helper for #5
+only prepares a **private, unencrypted staging directory**. Never publish that directory.
+It contains Git history, including commit messages, author details and deleted content.
+It does not advance transfer state, change Wiki.js or replace the full kit.
+
+On a connected development machine, test the Git step with a dedicated JCEE export
+repository and the full commit ID already present on the destination.
+
+```sh
+python3 tools/test-delta-bundle.py
+python3 tools/delta-bundle.py "$REPO" "$NEW_DIR" --since "$LAST" \
+  --wiki-digest "$WIKI_DIGEST" --source-host "$SOURCE_HOST" --dry-run
+```
+
+Remove `--dry-run` to write the bundle and manifest locally. The helper checks the
+baseline and every incoming tree for files outside `en/jcee/` except the root
+`.gitignore`. Renames count as a deletion and an addition. The supplied image digest
+is recorded for a future importer. Sealing, target verification, sync and rollback
+still require a separate implementation and rehearsal before use on a real wiki.
+
 ## Building the zips
 
 On a connected Linux machine with Docker: `build/build-package.sh amd64` and `build/build-package.sh arm64`.
